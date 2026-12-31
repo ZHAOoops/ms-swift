@@ -232,6 +232,7 @@ def process_and_validate_configs(
         configs.get('rl_config'),
         reward_config=configs.get('reward_config'),
         rollout_config=configs.get('rollout_config'),
+        generation_config=configs.get('generation_config'),
         logging_config=configs.get('logging_config'),
         quantize_config=configs.get('quantize_config'),
         megatron_config=configs.get('megatron_config'),

@@ -624,8 +624,16 @@ def test_build_rl_sampler_placement_and_replay_knob(monkeypatch):
     # the replay knob rides the value passed in -- it must NOT be read from
     # rollout_config.enable_sampling_replay, a field RolloutConfig does not have
     recipe_utils.build_rl_sampler(
-        model_config=model_config, rollout_config=RolloutConfig(), template=template, enable_sampling_replay=True)
+        model_config=model_config,
+        rollout_config=RolloutConfig(),
+        template=template,
+        enable_sampling_replay=True,
+        replay_temperature=0.8,
+        replay_json_schema='{}')
     assert calls[-1]['engine_args']['enable_sampling_replay'] is True
+    assert calls[-1]['engine_args']['replay_json_schema'] == '{}'
+    assert calls[-1]['engine_args']['replay_temperature'] == 0.8
+    assert calls[-1]['engine_args']['logprobs_mode'] == 'processed_logprobs'
     recipe_utils.build_rl_sampler(model_config=model_config, rollout_config=RolloutConfig(), template=template)
     assert 'enable_sampling_replay' not in calls[-1]['engine_args']
 
