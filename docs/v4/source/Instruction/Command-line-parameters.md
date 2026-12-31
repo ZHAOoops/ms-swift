@@ -705,8 +705,11 @@ reward模型参数将在PPO、GRPO中使用；teacher模型参数在GKD与GRPO�
 - log_entropy: 记录训练中的熵值变化动态，默认为False，具体参考[文档](./GRPO/GetStarted/GRPO.md#logged-metrics)
 - `use_rollout_token_constraints` 默认为 `false`。设为 `true` 后，v4 HF GRPO 在每个生成位置的合法集合内重新归一化 old、current 和 reference 策略，并在同一集合上计算熵。只有一个合法 token 时，其 logprob 和对应的策略梯度均为零。此选项改变训练目标，独立于 rollout 重要性采样校正。
   - 外接 JSON Schema 解码服务或自定义调度器须在每个 `RolloutOutput` 中返回例如 `{"response_token_ids":[[4,7,2]],"rollout_infos":{"allowed_token_ids":[[4,5],null,[2]]}}` 的字段。内置解码器不会自动提供这些集合。每个位置列出采样前所有合法 token ID，`null` 表示全词表。通信量随合法 ID 总数增长。
-  - 仅支持单轮、每请求一个输出、正温度、`padding_free=false`、无序列并行、无 Liger loss 和无 teacher。响应 ID 必须与参与 loss 的 token 完全一致，包括参与训练的 EOS。缺失、错位、空集、重复、越界或不含已选 token 时会报错。
+  - 仅支持单轮、每请求一个输出、正温度、`padding_free=false`、无序列并行、无 Liger loss 和无 teacher（含 `teacher_prompt`、`teacher_images`）。响应 ID 必须与参与 loss 的 token 完全一致，包括参与训练的 EOS。缺失、错位、空集、重复、越界或不含已选 token 时会报错。
   - 两端应使用相同的 tokenizer、前缀、温度及约束，关闭额外采样变换。若启用重要性采样校正，另需返回约束后归一化的 `rollout_logprobs`。训练端无法验证外部合法集合是否完整。
+  - 合法集合大时，可将该位置的列表换为 `{"exclude":[0,3],"vocab_size":100000}`，表示除 0、3 外全部可选。词表大小须等于模型输出维度，包含填充行。优先传较短的一侧。此形式减少传输量，训练时仍对该位置计算全词表归一化。
+  - 不支持局部 loss mask，包括含 0 的 `response_loss_mask`。训练目标假设部署时也应用相同硬约束，无法直接训练移除约束后的格式正确性。
+  - 安装仓库后，在根目录运行 `python examples/v4/train/grpo/external/token_constraints.py`。示例用单数字 JSON 枚举采样并通过 JSON 串联通训练评分。可用 `--produce` 和 `--consume` 通过管道分开运行。实际服务需从解码器获取每一步的合法集合。
 - rollout_importance_sampling_mode: 训推不一致校正模式，可选项为 `token_truncate`、`token_mask`、`sequence_truncate`、`sequence_mask`。默认为None，不启用校正。具体参考[文档](./GRPO/AdvancedResearch/training_inference_mismatch.md)
 - rollout_importance_sampling_threshold: 重要性采样权重的阈值，用于截断或屏蔽极端权重。默认为2.0。
 - log_rollout_offpolicy_metrics: 当 `rollout_importance_sampling_mode` 未设置时，是否记录训推不一致诊断指标（KL、PPL、χ²等）。当设置了 `rollout_importance_sampling_mode` 时，指标会自动记录。默认为False。

@@ -338,6 +338,14 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
                                  f'({loss_types}).')
 
     def _init_grpo(self):
+        if self.use_rollout_token_constraints:
+            if self.rlhf_type != 'grpo':
+                raise ValueError('use_rollout_token_constraints requires rlhf_type=grpo')
+            if (self.padding_free or self.sequence_parallel_size > 1 or self.use_liger_kernel
+                    or self.teacher_model is not None or self.teacher_model_server is not None
+                    or self.temperature <= 0):
+                raise ValueError('use_rollout_token_constraints requires padded HF GRPO, positive temperature, '
+                                 'no sequence parallelism, no Liger loss and no teacher')
         if self.rlhf_type != 'grpo':
             return
         if self.cached_dataset or self.cached_val_dataset:
