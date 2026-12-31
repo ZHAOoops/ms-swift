@@ -1692,6 +1692,7 @@ def initialize_rl_devices(
         rl_config=rl_config,
         reward_config=reward_config,
         rollout_config=rollout_config,
+        generation_config=configs.generation,
         logging_config=logging_config,
         quantize_config=quantize_config,
         megatron_config=megatron_config,
@@ -1865,6 +1866,8 @@ def build_rl_sampler(
     resource_plan: Any = None,
     colocate: bool = False,
     enable_sampling_replay: bool = False,
+    replay_json_schema: Optional[str] = None,
+    replay_temperature: Optional[float] = None,
     router_replay_mode: str = 'disabled',
     distributed_config: Optional['DistributedConfig'] = None,
     template_config: Optional['TemplateConfig'] = None,
@@ -1922,7 +1925,11 @@ def build_rl_sampler(
     if colocate:
         sampler_engine_args['enable_sleep_mode' if backend == 'vllm' else 'enable_memory_saver'] = True
     if enable_sampling_replay:
-        sampler_engine_args['enable_sampling_replay'] = True
+        sampler_engine_args.update(enable_sampling_replay=True, logprobs_mode='processed_logprobs')
+        if replay_temperature is not None:
+            sampler_engine_args['replay_temperature'] = replay_temperature
+        if replay_json_schema is not None:
+            sampler_engine_args['replay_json_schema'] = replay_json_schema
     if rollout_config.weight_sync_backend == 'delta_sharded':
         # The delta lane needs engine-side registration before the sampler starts (vLLM weight-
         # transfer engine / SGLang delta loader); the KV-release lane needs the sleep knob on.

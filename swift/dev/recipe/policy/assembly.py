@@ -254,6 +254,15 @@ def build_policy_objects(
     rl, rollout_config, reward = configs.rl, configs.rollout, configs.reward
     assert rl is not None and rollout_config is not None and reward is not None
     normalize_rl_type(rl)
+    judge_adapters = reuse_judge_adapters(reward, configs.model, rollout_config.rollout_sampler)
+    if rl.enable_sampling_replay:
+        if teacher_prompt or judge_adapters:
+            raise ValueError('enable_sampling_replay cannot share the sampler with a judge or use teacher_prompt.')
+        import inspect
+        from twinkle.sampler.vllm_sampler.vllm_engine import VLLMEngine
+        if not {'replay_json_schema', 'replay_temperature'} <= set(inspect.signature(VLLMEngine).parameters):
+            raise RuntimeError('Install the Twinkle native sampling replay patch on all Ray nodes before '
+                               'using enable_sampling_replay.')
     remote = configs.distributed.mode == 'remote'
     sp = configs.template.sequence_parallel_size
     mesh = None if remote or (configs.distributed.mode == 'ray' and sp <= 1) else build_dp_mesh(configs.distributed, sp)
@@ -298,11 +307,13 @@ def build_policy_objects(
         resource_plan=resource_plan,
         colocate=colocate,
         enable_sampling_replay=rl.enable_sampling_replay,
+        replay_json_schema=rl.replay_json_schema,
+        replay_temperature=effective_temperature(configs.generation) if rl.enable_sampling_replay else None,
         router_replay_mode=rl.router_replay_mode,
         distributed_config=configs.distributed,
         template_config=configs.template,
         tuner_config=configs.tuner,
-        adapters=reuse_judge_adapters(reward, configs.model, rollout_config.rollout_sampler),
+        adapters=judge_adapters,
     )
     # The critic holds its own DeviceGroup, so the policy's cards lend to the sampler like any run without one.
     engine, adapter = build_policy_stream(

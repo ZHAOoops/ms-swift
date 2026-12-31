@@ -1,6 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
+import json
+import math
 from typing import TYPE_CHECKING, Optional, get_args
 
 from swift.dev.utils.logger import get_logger
@@ -10,9 +12,9 @@ from .rl_config import (DISTILL_RL_TYPES, F_DIVERGENCE_TYPE, ONLINE_RL_TYPES, PO
                         RL_TYPES_DROPPING_REF_AT_BETA_ZERO, RL_TYPES_USING_REF_MODEL, STREAMING_RL_TYPES)
 
 if TYPE_CHECKING:
-    from swift.dev.config import (CheckpointConfig, ConvertConfig, DatasetConfig, DistributedConfig, InferConfig,
-                                  LoggingConfig, MegatronConfig, ModelConfig, MoEConfig, QuantizeConfig, RewardConfig,
-                                  RLConfig, RolloutConfig, TemplateConfig, TrainConfig, TunerConfig)
+    from swift.dev.config import (CheckpointConfig, ConvertConfig, DatasetConfig, DistributedConfig, GenerationConfig,
+                                  InferConfig, LoggingConfig, MegatronConfig, ModelConfig, MoEConfig, QuantizeConfig,
+                                  RewardConfig, RLConfig, RolloutConfig, TemplateConfig, TrainConfig, TunerConfig)
 
 logger = get_logger()
 
@@ -33,6 +35,7 @@ def validate_configs(
     megatron_config: Optional['MegatronConfig'] = None,
     moe_config: Optional['MoEConfig'] = None,
     *,
+    generation_config: Optional['GenerationConfig'] = None,
     training: bool = True,
 ) -> None:
     """Validate cross-Config constraints before anything heavy is built; raises ValueError."""
@@ -113,6 +116,8 @@ def validate_configs(
     _check_logging(logging_config)
     _check_rl_ref_model(tuner_config, rl_config)
     _check_rl_advanced(train_config, rl_config, reward_config, rollout_config, distributed_config, model_config)
+    if rl_config is not None and rl_config.enable_sampling_replay:
+        _check_replay_sampling(generation_config, template_config, rollout_config)
     _check_online_rl_val_dataset(dataset_config, rl_config)
     _check_grpo_truncation_strategy(template_config, rl_config)
     _check_rl_completion_budget(template_config, rl_config)
@@ -549,6 +554,7 @@ _POLICY_ONLY_KNOBS = (
     'sync_ref_model',
     'router_replay_mode',
     'enable_sampling_replay',
+    'replay_json_schema',
     'score_centering',
     'teacher_kl_coef',
 )
@@ -1471,6 +1477,32 @@ def _check_score_centering(
                                   'top-k fields; update the pinned Twinkle before enabling score_centering.')
 
 
+def _check_replay_sampling(generation: Optional['GenerationConfig'], template: 'TemplateConfig',
+                           rollout: Optional['RolloutConfig']) -> None:
+    if generation is None or not generation.top_k or generation.top_k < 1:
+        raise ValueError('enable_sampling_replay requires explicit top_k > 0 even for JSON Schema or top_p. '
+                         'A finite top_k changes the support. Disable replay if that is unintended.')
+    temperature = generation.temperature if generation.temperature is not None else 1.
+    # vLLM clamps tiny positive temperatures, which changes the replay distribution.
+    if not math.isfinite(temperature) or temperature < 0.01:
+        raise ValueError('enable_sampling_replay needs finite temperature >= 0.01.')
+    if generation.repetition_penalty not in (None, 1.) or generation.structured_outputs_regex:
+        raise ValueError('enable_sampling_replay requires neutral repetition_penalty and no structured_outputs_regex.')
+    if generation.top_p is not None and not 0 < generation.top_p <= 1:
+        raise ValueError('enable_sampling_replay requires top_p in (0, 1].')
+    if template.sequence_parallel_size > 1:
+        raise ValueError('enable_sampling_replay requires sequence_parallel_size=1.')
+    if rollout is None or rollout.rollout_sampler != 'vllm' or rollout.async_mode != 'none':
+        raise ValueError('enable_sampling_replay needs synchronous rollout_sampler=vllm.')
+    if rollout.harness or rollout.tools or rollout.segment_policy != 'drop':
+        raise ValueError('enable_sampling_replay needs single-turn generation without tools, harness or segments.')
+    # process_configs sizes the synced LoRA slots even for a plain CLI run.
+    overrides = set(rollout.vllm_engine_kwargs) - {'max_loras', 'max_lora_rank'}
+    if rollout.vllm_speculative_config or overrides or rollout.vllm_reasoning_parser:
+        raise ValueError('enable_sampling_replay requires no speculative decoding, reasoning parser or '
+                         'non-LoRA vllm_engine_kwargs overrides.')
+
+
 def _check_sampling_replay(
     cfg: 'RLConfig',
     rollout_config: Optional['RolloutConfig'] = None,
@@ -1478,10 +1510,12 @@ def _check_sampling_replay(
 ) -> None:
     """Reject sampling-replay combinations dev cannot honour, so the knob is never silently dropped.
 
-    GRPO-only, no loss-side KL (beta must be 0 unless folded into the reward), no multi-turn, no
+    GRPO-only, no reference scoring or entropy, no multi-turn, no
     context parallelism.
     """
     if not cfg.enable_sampling_replay:
+        if cfg.replay_json_schema is not None:
+            raise ValueError('replay_json_schema requires enable_sampling_replay.')
         return
     if cfg.rl_type not in POLICY_RL_TYPES:
         raise ValueError('enable_sampling_replay requires the shared policy forward path.')
@@ -1496,19 +1530,32 @@ def _check_sampling_replay(
                              'sampling mask with the training forward, which the CP split redistributes across '
                              'ranks. Set context_parallel_size=1 and drop the cp axis of parallel_spec, or disable '
                              'enable_sampling_replay.')
-    calculate_kl = cfg.calculate_KL is not False
-    loss_beta = (
-        cfg.beta if
-        (cfg.advantage_estimator != 'gae' and cfg.beta is not None and not cfg.kl_in_reward and calculate_kl) else None)
-    if loss_beta:
-        raise ValueError(f'enable_sampling_replay forbids a GRPO KL penalty in the loss (beta must be 0), but '
-                         f'beta={loss_beta} would reach GRPOLoss. Set beta=0, or fold the KL into the reward '
-                         'with kl_in_reward=True, or disable enable_sampling_replay.')
     if rollout_config is not None and rollout_config.max_turns is not None:
         raise ValueError('enable_sampling_replay does not support multi-turn rollouts: tool/observation turns '
                          'are trainable but were not drawn from the sampled policy, so they have no sampling '
                          'mask to replay against (GRPOLoss rejects the resulting loss_mask != trainable). Set '
                          'max_turns=None, or disable enable_sampling_replay.')
+
+    if cfg.rl_type != 'grpo' or cfg.advantage_estimator not in (None, 'grpo'):
+        raise ValueError('enable_sampling_replay requires rl_type=grpo and advantage_estimator=grpo.')
+    if distributed_config and (distributed_config.mode != 'ray' or distributed_config.backend not in (None, 'hf')):
+        raise ValueError('enable_sampling_replay requires mode=ray and backend=hf.')
+    if cfg.beta != 0 or cfg.kl_in_reward or cfg.sync_ref_model or cfg.ref_model or cfg.ref_adapters:
+        raise ValueError('enable_sampling_replay: beta must be 0, kl_in_reward=false and no reference model.')
+    if cfg.rollout_importance_sampling_mode or cfg.log_rollout_offpolicy_metrics:
+        raise ValueError('enable_sampling_replay uses sampled old logps. Disable rollout_importance_sampling_mode '
+                         'and log_rollout_offpolicy_metrics to avoid an unmasked scoring pass.')
+    if cfg.log_entropy or cfg.top_entropy_quantile != 1:
+        raise ValueError('enable_sampling_replay requires log_entropy=false and top_entropy_quantile=1.')
+    if cfg.teacher_model or cfg._teacher_dynamic_self or cfg.sdar_loss_coef or cfg.score_centering:
+        raise ValueError('enable_sampling_replay does not support teacher scoring, SDAR or score_centering.')
+    if cfg.replay_json_schema is not None:
+        try:
+            schema = json.loads(cfg.replay_json_schema)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('replay_json_schema must be a JSON object string.') from exc
+        if not isinstance(schema, dict):
+            raise ValueError('replay_json_schema must describe a JSON Schema object.')
 
 
 def _check_segments(cfg: 'RLConfig',
