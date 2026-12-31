@@ -48,6 +48,7 @@ from swift.rlhf_trainers.gkd_helpers import (assemble_teacher_completion_logprob
                                              build_teacher_requests, encode_teacher_view,
                                              fetch_teacher_parsed_by_routing, remap_teacher_logps_to_student_frame,
                                              should_compute_local_teacher_logps)
+from swift.rlhf_trainers.token_constraints import TokenConstraints
 from swift.sequence_parallel import GatherLoss, sequence_parallel
 from swift.template import Template, TemplateInputs
 from swift.trainers import SwiftMixin, disable_gradient_checkpointing
@@ -108,6 +109,11 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         self._pop_teacher_kwargs(kwargs)
         self._prepare_algorithm_params()
         super().__init__(model, ref_model, *_args, **kwargs)
+        if args.use_rollout_token_constraints and (self.template.padding_free
+                                                   or self.template.sequence_parallel_size > 1 or args.use_liger_kernel
+                                                   or self._has_teacher_explicit() or args.temperature <= 0):
+            raise ValueError('use_rollout_token_constraints requires padded HF GRPO, positive temperature, '
+                             'no sequence parallelism, no Liger loss and no teacher')
         self._prepare_chord_dataset()
         self.prepare_rollout()
         self._prepare_rewards(reward_funcs, reward_model, reward_templates)
@@ -734,11 +740,20 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 # encoding, so collate a separate teacher micro-batch (different length).
                 has_opsd_batch = build_opsd_samples(batch)
                 is_opsd = (has_opsd_batch and (self._has_teacher_explicit() or self._is_dynamic_self_distillation))
+                if is_opsd and self.args.use_rollout_token_constraints:
+                    raise ValueError('Token constraints do not support teacher_prompt or teacher_images')
                 if is_opsd:
                     teacher_model_inputs, teacher_grpo_batch = self._collate_teacher_opsd_batch(batch, template)
 
             model_inputs.pop('labels', None)
             batch_encoded_inputs = {'model_inputs': model_inputs, 'grpo_batch': grpo_batch}
+            constraints = None
+            if self.args.use_rollout_token_constraints:
+                if self.dynamic_num_samples:
+                    raise ValueError('Token constraints require one rollout output per request')
+                constraints = TokenConstraints.from_rollout(batch, model_inputs['input_ids'],
+                                                            grpo_batch.completion_mask)
+                batch_encoded_inputs['token_constraints'] = constraints
             if self.dynamic_num_samples and self.is_multimodal:
                 batch_encoded_inputs['_origin_data'] = batch
             if self._has_teacher and self.use_teacher_api:
@@ -750,19 +765,26 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             with torch.no_grad(), disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs):
                 grpo_batch.old_per_token_logps = (
                     self._get_per_token_logps_and_entropies(
-                        self.model, model_inputs, grpo_batch, origin_data=origin_data)[0])
+                        self.model, model_inputs, grpo_batch, origin_data=origin_data,
+                        token_constraints=constraints)[0])
                 if self.beta == 0.0:
                     ref_per_token_logps = None
                 elif self.ref_model is not None:
                     with disable_gradient_checkpointing(self.ref_model, self.args.gradient_checkpointing_kwargs):
-                        ref_per_token_logps = \
-                            self._get_per_token_logps_and_entropies(
-                                self.ref_model, model_inputs, grpo_batch, origin_data=origin_data)[0]
+                        ref_per_token_logps = self._get_per_token_logps_and_entropies(
+                            self.ref_model,
+                            model_inputs,
+                            grpo_batch,
+                            origin_data=origin_data,
+                            token_constraints=constraints)[0]
                 else:
                     with self.null_ref_context():
-                        ref_per_token_logps = \
-                            self._get_per_token_logps_and_entropies(
-                                self.model, model_inputs, grpo_batch, origin_data=origin_data)[0]
+                        ref_per_token_logps = self._get_per_token_logps_and_entropies(
+                            self.model,
+                            model_inputs,
+                            grpo_batch,
+                            origin_data=origin_data,
+                            token_constraints=constraints)[0]
                 grpo_batch.ref_per_token_logps = ref_per_token_logps
                 # OPD-RL: local teacher logp on the sampled tokens (API path filled later).
                 if should_compute_local_teacher_logps(
@@ -859,9 +881,10 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 loss = compute_chord_loss(self, grpo_loss=loss)
             return loss
         else:
-            return self._compute_loss(model, model_inputs, grpo_batch, origin_data)
+            constraints = inputs['token_constraints'] if self.args.use_rollout_token_constraints else None
+            return self._compute_loss(model, model_inputs, grpo_batch, origin_data, constraints)
 
-    def _compute_loss(self, model, model_inputs, grpo_batch, origin_data=None):
+    def _compute_loss(self, model, model_inputs, grpo_batch, origin_data=None, token_constraints=None):
         mode = 'train' if self.model.training else 'eval'
 
         # Check batch size and decide processing strategy
@@ -871,14 +894,17 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
 
         should_chunk = self.dynamic_num_samples and any(gather_object([batch_size > expected_bs]))
         if not should_chunk:
-            return self._compute_loss_single(model, model_inputs, grpo_batch)
+            return self._compute_loss_single(model, model_inputs, grpo_batch, token_constraints)
         else:
+            if token_constraints is not None:
+                raise ValueError('Token constraints do not support dynamic batch slicing')
             # maybe dynamic rollout num for multi-turn training
             return self._compute_loss_chunked(model, model_inputs, grpo_batch, origin_data)
 
-    def _compute_loss_single(self, model, model_inputs, grpo_batch):
+    def _compute_loss_single(self, model, model_inputs, grpo_batch, token_constraints=None):
         """Original loss computation logic for single batch processing."""
-        loss, metrics_data = self._compute_loss_and_metrics(model, model_inputs, grpo_batch)
+        loss, metrics_data = self._compute_loss_and_metrics(
+            model, model_inputs, grpo_batch, token_constraints=token_constraints)
         self._update_metrics(metrics_data)
         return loss
 
@@ -935,13 +961,14 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                                   model,
                                   model_inputs: Dict[str, Any],
                                   grpo_batch: GRPOBatch,
-                                  policy_loss_scale: float = 1.0):
+                                  policy_loss_scale: float = 1.0,
+                                  token_constraints=None):
         """Core loss computation without metrics recording."""
         mode = 'train' if self.model.training else 'eval'
         completion_mask = grpo_batch.completion_mask
         truncated_mask = grpo_batch.truncated_mask
         per_token_logps, entropies = self._get_per_token_logps_and_entropies(
-            model, model_inputs, grpo_batch, compute_entropy=self.compute_entropy)
+            model, model_inputs, grpo_batch, compute_entropy=self.compute_entropy, token_constraints=token_constraints)
 
         entropy_mask = None
         entropy_metrics = {}
@@ -1568,12 +1595,14 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
 
         return per_token_logps, entropies
 
-    def _get_logps_via_local_forward(self,
-                                     model: torch.nn.Module,
-                                     model_inputs: Dict[str, Any],
-                                     logits_to_keep: int,
-                                     input_ids: torch.Tensor,
-                                     compute_entropy: bool = False) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def _get_logps_via_local_forward(
+            self,
+            model: torch.nn.Module,
+            model_inputs: Dict[str, Any],
+            logits_to_keep: int,
+            input_ids: torch.Tensor,
+            compute_entropy: bool = False,
+            token_constraints: Optional[TokenConstraints] = None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Get per token logps via local forward pass, returns rmpad format [1, total_nnz] for padding_free mode"""
         if 'use_cache' in self.model_kwarg_keys:
             model_inputs['use_cache'] = False
@@ -1588,6 +1617,8 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         logits.div_(self.temperature)
 
         input_ids_for_logps = input_ids[:, -logits_to_keep:]
+        if token_constraints is not None:
+            return token_constraints.score(logits, input_ids_for_logps, compute_entropy=compute_entropy)
 
         is_padding_free = self.template.padding_free
         if is_padding_free:
@@ -1620,7 +1651,8 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                                            model_inputs: Dict[str, Any],
                                            grpo_batch: GRPOBatch,
                                            compute_entropy=False,
-                                           origin_data=None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+                                           origin_data=None,
+                                           token_constraints=None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
         Compute per-token log probabilities and entropies with memory-efficient batching.
 
@@ -1634,7 +1666,7 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         should_chunk = self.dynamic_num_samples and any(gather_object([batch_size > expected_bs]))
         if not should_chunk:
             return self._get_per_token_logps_and_entropies_single(
-                model, model_inputs, grpo_batch, compute_entropy=compute_entropy)
+                model, model_inputs, grpo_batch, compute_entropy=compute_entropy, token_constraints=token_constraints)
         else:
             return self._get_per_token_logps_and_entropies_chunked(
                 model, model_inputs, grpo_batch, compute_entropy=compute_entropy, origin_data=origin_data)
@@ -1643,7 +1675,9 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                                                   model,
                                                   model_inputs: Dict[str, Any],
                                                   grpo_batch: GRPOBatch,
-                                                  compute_entropy=False) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+                                                  compute_entropy=False,
+                                                  token_constraints=None
+                                                  ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         logits_to_keep = grpo_batch.logits_to_keep
         input_ids = model_inputs['input_ids']
         is_padding_free = self.template.padding_free
@@ -1665,7 +1699,12 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             # has been removed to keep the shift logic in one place).
             # Returns [1, total_nnz] in padding_free mode, or [batch_size, logits_to_keep] otherwise
             logps, entropies = self._get_logps_via_local_forward(
-                model, model_inputs, logits_to_keep, input_ids, compute_entropy=compute_entropy)
+                model,
+                model_inputs,
+                logits_to_keep,
+                input_ids,
+                compute_entropy=compute_entropy,
+                token_constraints=token_constraints)
 
         # Unpad for padding_free mode (both SP and non-SP paths need this)
         if is_padding_free:
