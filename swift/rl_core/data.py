@@ -12,6 +12,7 @@ from swift.template import Messages
 from swift.utils import get_logger, remove_response
 
 if TYPE_CHECKING:
+    from .token_constraints import TokenConstraints
     from swift.infer_engine.protocol import RolloutInferRequest
     from swift.rlhf_trainers.gkd_loss import DataSource
 
@@ -331,6 +332,7 @@ class GRPOBatch:
     advantages: Optional[torch.Tensor] = None  # [B, T] per-token (base broadcast minus per-token teacher KL)
     num_items_in_batch: Optional[torch.Tensor] = None  # scalar
     logits_to_keep: Optional[int] = None
+    token_constraints: Optional[TokenConstraints] = None
 
     def to_device(self, device) -> 'GRPOBatch':
         """Move all tensor fields to ``device`` in place (Ray: collated on the CPU

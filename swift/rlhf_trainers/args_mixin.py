@@ -355,6 +355,8 @@ class GRPOArgumentsMixin(RolloutTrainerArgumentsMixin):
             using fewer generations during evaluation to save computation. If `None`, uses the value of
             `num_generations`. Defaults to None.
         dataset_shuffle (Optional[bool]): Whether to shuffle the dataset. Defaults to True.
+        use_rollout_token_constraints (bool): Normalize HF GRPO policies over legal token IDs supplied by
+            the rollout service in rollout_infos. Defaults to False.
         rollout_importance_sampling_mode (Optional[Literal['token_truncate', 'token_mask', 'sequence_truncate',
             'sequence_mask']]): The training-pull inconsistency correction mode. Options are `token_truncate`,
             `token_mask`, `sequence_truncate`, and `sequence_mask`. Defaults to None, disabling correction.
@@ -472,6 +474,8 @@ class GRPOArgumentsMixin(RolloutTrainerArgumentsMixin):
 
     # dataset
     dataset_shuffle: Optional[bool] = True
+
+    use_rollout_token_constraints: bool = False
 
     # Rollout Importance Sampling Correction (off-policy correction)
     # Set to None to disable, or choose from: 'token_truncate', 'token_mask', 'sequence_truncate', 'sequence_mask'
