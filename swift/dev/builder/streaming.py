@@ -114,12 +114,14 @@ def build_rollout(sampler: Any,
     if replay_json_schema is None:
         request = SamplingParams(**sampling_params)
     else:
-        from .replay import SchemaSamplingParams
+        from .replay import ReplayPolicy, SchemaSamplingParams
 
-        request = SchemaSamplingParams(
-            **sampling_params,
-            replay_json_schema=replay_json_schema,
-            policy_temperature=sampling_params.get('temperature', 1.))
+        policy = ReplayPolicy(
+            schema=replay_json_schema,
+            temperature=sampling_params.get('temperature', 1.),
+            top_k=sampling_params['top_k'],
+            top_p=sampling_params.get('top_p', 1.))
+        request = SchemaSamplingParams(**sampling_params, policy=policy)
     return MultiTurnRollout(
         sampler,
         template,

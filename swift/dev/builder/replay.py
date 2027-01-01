@@ -1,25 +1,33 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from dataclasses import dataclass
 from twinkle.data_format import SamplingParams
-from typing import Optional
 
 
-@dataclass
+@dataclass(frozen=True)
+class ReplayPolicy:
+    """Run-level constraints, kept separate from Twinkle's per-row sampling overrides."""
+
+    schema: str
+    temperature: float
+    top_k: int
+    top_p: float
+
+
+@dataclass(kw_only=True)
 class SchemaSamplingParams(SamplingParams):
     """Keep the schema serializable until Twinkle builds the request on the sampler worker."""
 
-    replay_json_schema: Optional[str] = None
-    policy_temperature: float = 1.0
+    policy: ReplayPolicy
 
     def to_vllm(self, **kwargs):
         from vllm.sampling_params import StructuredOutputsParams
 
-        if 'structured_outputs' in kwargs or self.replay_json_schema is None:
-            raise ValueError('Expected a single replay_json_schema for structured_outputs.')
-        params = super().to_vllm(structured_outputs=StructuredOutputsParams(json=self.replay_json_schema), **kwargs)
-        # MultiTurnRollout can override sampling fields per row. Training uses the run's temperature.
-        if params.temperature != self.policy_temperature:
-            raise ValueError('Sampling replay requires the policy temperature on every request.')
-        if params.top_k < 1:
-            raise ValueError('Sampling replay requires positive top_k on every request.')
+        # MultiTurnRollout uses dataclasses.replace with JSON fields from the row. A row
+        # cannot provide a ReplayPolicy and must never replace the run's validation values.
+        if not isinstance(self.policy, ReplayPolicy) or 'structured_outputs' in kwargs:
+            raise ValueError('Cannot override the replay policy or structured_outputs.')
+        params = super().to_vllm(structured_outputs=StructuredOutputsParams(json=self.policy.schema), **kwargs)
+        for key in ('temperature', 'top_k', 'top_p'):
+            if getattr(params, key) != getattr(self.policy, key):
+                raise ValueError(f'Sampling replay requires the policy {key} on every request.')
         return params

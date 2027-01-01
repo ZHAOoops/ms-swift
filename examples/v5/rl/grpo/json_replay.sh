@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-GPU smoke test. Install Twinkle with modelscope/twinkle#562 and vLLM 0.33.0 on every Ray node first.
+# One-GPU smoke test. Install Twinkle with modelscope/twinkle#562 and vLLM 0.35.0 on every Ray node first.
 # The schema restricts output to a JSON number. top_k is a second, explicit filter.
 set -eu
 export USE_SWIFT_V5=1

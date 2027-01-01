@@ -93,7 +93,7 @@ def test_schema_request(monkeypatch):
     import pickle
     import sys
     from dataclasses import replace
-    from twinkle.data_format import SamplingParams
+    from twinkle.data_format import SamplingParams, attach_user_data
     from twinkle.sampler.vllm_sampler.vllm_engine import _token_sampling_params
 
     from swift.dev.builder.streaming import build_rollout, rollout_sampling_params
@@ -115,9 +115,11 @@ def test_schema_request(monkeypatch):
     assert native.structured_outputs.json == SCHEMA
     assert native.seed is not None and native.logprobs == 0
     assert native.temperature == 0.8 and native.top_k == 4
-    with pytest.raises(ValueError, match='temperature'):
-        replace(request, temperature=0.5).to_vllm()
-    with pytest.raises(ValueError, match='top_k'):
-        replace(request, top_k=-1).to_vllm()
+    for key, value in [('temperature', 0.5), ('top_k', -1), ('top_k', 32), ('top_p', 0.5), ('policy', {})]:
+        row = attach_user_data({}, sampling_params={key: value})
+        with pytest.raises(ValueError, match=key):
+            rollout._episode_params(row).to_vllm()
+    # Twinkle may adjust the remaining token budget and seed between requests.
+    assert replace(request, max_tokens=3, seed=17).to_vllm().structured_outputs.json == SCHEMA
     with pytest.raises(ValueError, match='structured_outputs'):
         request.to_vllm(structured_outputs=object())
