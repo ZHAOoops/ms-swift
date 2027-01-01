@@ -221,6 +221,8 @@ class RLConfig(Config):
     # Replay the sampler's per-token distribution in the training forward so the GRPO ratio is
     # measured against the exact support set (GRPO-only; no KL penalty, no multi-turn).
     enable_sampling_replay: bool = False
+    # A JSON object string for the policy sampler only (never the teacher or a judge).
+    replay_json_schema: Optional[str] = None
     # Private resolved state: an explicit teacher_model == model became a dynamic self-teacher.
     _teacher_dynamic_self: bool = False
     # LoRA dynamic self-teacher scores the adapter-disabled base view. Private.

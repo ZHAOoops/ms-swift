@@ -336,6 +336,7 @@ def build_policy_objects(
         template,
         rollout_config,
         sampling_params=params,
+        replay_json_schema=rl.replay_json_schema,
         remote=not remote,
         inflight=inflight_rows(rollout_config, batch_size, max(1, rl.num_generations)),
         seed=configs.train.seed,

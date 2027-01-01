@@ -653,7 +653,10 @@ USE_SWIFT_V5=1 CUDA_VISIBLE_DEVICES=0 swift rl --rlhf_type dpo --model <model> -
 - off_policy_sequence_mask_delta: Off-Policy Sequence Masking 阈值，来自 [论文](https://arxiv.org/abs/2512.02556)。设置后计算每个序列的 `mean(old_policy_logps - policy_logps)`，若该值大于阈值且该序列的优势为负，则该序列不参与损失计算。默认为 None。
 - router_replay_mode: MoE 模型训练时路由器的回放模式，可选为'disabled'，'R2'，'R3'。默认为'disabled'。R3 重放采样侧导出的路由，采样侧 vLLM 引擎须在 `vllm_engine_kwargs` 中开启 `enable_return_routed_experts`（如 `--vllm_engine_kwargs '{"enable_return_routed_experts": true}'`），否则引擎不导出路由，训练侧会明确报错而不降级。R2 不支持 `--mode remote`。
 - actor_param_dtype: [v5] 在线训练（grpo/ppo/real/gkd）时 policy 参数的存储精度，可选为'float32'，'float16'，'bfloat16'，默认为'float32'。计算精度仍由 `torch_dtype` 决定，两者独立，半精度存储一般与计算精度取同一类型（如 `--torch_dtype float16 --actor_param_dtype float16`）。LoRA 下底座是冻结的，设为半精度可省约一半显存（如 30B MoE），代价是合并后发布给采样引擎的权重带半精度舍入；全参训练、megatron 后端、remote 模式下该参数不生效，显式设置会被拒绝。
-- enable_sampling_replay: [v5] 是否启用采样回放。默认为 False。
+- enable_sampling_replay: [v5] 实验功能，默认关闭。使用 `replay_json_schema` 时限 Ray、HF、vLLM V2 同步单轮 GRPO。设置 `--beta 0`，关闭奖励 KL、参考模型、教师、熵、旧策略重算（rollout IS 和离策略诊断）、序列或上下文并行、投机解码及分数惩罚。温度必须有限且至少为 0.01，须显式指定正整数 `--top_k`。
+- replay_json_schema: [v5] 可选 JSON 对象字符串，例如 `--replay_json_schema '{"type":"number"}'`，作用于每次策略请求。Swift 检查对象格式，vLLM 校验支持的 Schema 子集。长度上限仍可能截断 JSON。返回集合包含 Schema、top-k 和 top-p 的共同过滤结果，有限的 k 可能排除合法 token。不支持关闭 k 的纯 Schema 或纯 top-p。旧策略采用采样后返回的对数概率，训练时按相同温度在**已记录的集合**上对当前 logits 重新归一化，不重算 top-k，也不估计无约束策略。传输量随生成 token 数与 k 的乘积增长。
+
+  在每个节点安装 vLLM 0.35.0 和包含 [Twinkle #562](https://github.com/modelscope/twinkle/pull/562) 的版本以返回原生掩码和采样后的对数概率。运行 `bash examples/v5/rl/grpo/json_replay.sh`。Swift 在每次 vLLM 请求中传递 Schema。请使用规则奖励，每行保持相同的 Schema、温度、top-k 和 top-p。运行 `bash examples/v5/rl/grpo/json_replay/run.sh` 可用本地随机初始化的 Llama 做单卡验证。脚本在 GRPO 训练中记录掩码与采样后的对数概率，再用初始权重分别在记录的支持集和全词表上给同一批 token 打分。
 
 ### CHORD参数
 

@@ -65,6 +65,7 @@ def build_rollout(sampler: Any,
                   rollout_config: Any,
                   *,
                   sampling_params: Dict[str, Any],
+                  replay_json_schema: Optional[str] = None,
                   remote: bool = False,
                   inflight: Optional[int] = None,
                   seed: Optional[int] = None,
@@ -110,10 +111,21 @@ def build_rollout(sampler: Any,
 
         kwargs['on_episode_end'] = PluginRegistry.resolve('episode_end', episode_end, config=rollout_config)
         kwargs['episode_end_weights'] = getattr(rollout_config, 'sandbox_reward_weights', None)
+    if replay_json_schema is None:
+        request = SamplingParams(**sampling_params)
+    else:
+        from .replay import ReplayPolicy, SchemaSamplingParams
+
+        policy = ReplayPolicy(
+            schema=replay_json_schema,
+            temperature=sampling_params.get('temperature', 1.),
+            top_k=sampling_params['top_k'],
+            top_p=sampling_params.get('top_p', 1.))
+        request = SchemaSamplingParams(**sampling_params, policy=policy)
     return MultiTurnRollout(
         sampler,
         template,
-        sampling_params=SamplingParams(**sampling_params),
+        sampling_params=request,
         max_turns=(getattr(rollout_config, 'max_turns', None) or 1),
         max_trajectory_tokens=getattr(rollout_config, 'max_trajectory_tokens', None),
         env=env,

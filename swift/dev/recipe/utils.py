@@ -1692,6 +1692,7 @@ def initialize_rl_devices(
         rl_config=rl_config,
         reward_config=reward_config,
         rollout_config=rollout_config,
+        generation_config=configs.generation,
         logging_config=logging_config,
         quantize_config=quantize_config,
         megatron_config=megatron_config,
