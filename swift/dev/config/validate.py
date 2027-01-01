@@ -1,6 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
+import json
+import math
 from typing import TYPE_CHECKING, Optional, get_args
 
 from swift.dev.utils.logger import get_logger
@@ -10,9 +12,9 @@ from .rl_config import (DISTILL_RL_TYPES, F_DIVERGENCE_TYPE, ONLINE_RL_TYPES, PO
                         RL_TYPES_DROPPING_REF_AT_BETA_ZERO, RL_TYPES_USING_REF_MODEL, STREAMING_RL_TYPES)
 
 if TYPE_CHECKING:
-    from swift.dev.config import (CheckpointConfig, ConvertConfig, DatasetConfig, DistributedConfig, InferConfig,
-                                  LoggingConfig, MegatronConfig, ModelConfig, MoEConfig, QuantizeConfig, RewardConfig,
-                                  RLConfig, RolloutConfig, TemplateConfig, TrainConfig, TunerConfig)
+    from swift.dev.config import (CheckpointConfig, ConvertConfig, DatasetConfig, DistributedConfig, GenerationConfig,
+                                  InferConfig, LoggingConfig, MegatronConfig, ModelConfig, MoEConfig, QuantizeConfig,
+                                  RewardConfig, RLConfig, RolloutConfig, TemplateConfig, TrainConfig, TunerConfig)
 
 logger = get_logger()
 
@@ -33,6 +35,7 @@ def validate_configs(
     megatron_config: Optional['MegatronConfig'] = None,
     moe_config: Optional['MoEConfig'] = None,
     *,
+    generation_config: Optional['GenerationConfig'] = None,
     training: bool = True,
 ) -> None:
     """Validate cross-Config constraints before anything heavy is built; raises ValueError."""
@@ -113,6 +116,8 @@ def validate_configs(
     _check_logging(logging_config)
     _check_rl_ref_model(tuner_config, rl_config)
     _check_rl_advanced(train_config, rl_config, reward_config, rollout_config, distributed_config, model_config)
+    if rl_config is not None and rl_config.replay_json_schema is not None:
+        _check_schema_replay(rl_config, generation_config, template_config, rollout_config, distributed_config)
     _check_online_rl_val_dataset(dataset_config, rl_config)
     _check_grpo_truncation_strategy(template_config, rl_config)
     _check_rl_completion_budget(template_config, rl_config)
@@ -549,6 +554,7 @@ _POLICY_ONLY_KNOBS = (
     'sync_ref_model',
     'router_replay_mode',
     'enable_sampling_replay',
+    'replay_json_schema',
     'score_centering',
     'teacher_kl_coef',
 )
@@ -1469,6 +1475,54 @@ def _check_score_centering(
     if 'score_centering' not in signature(GRPOLoss.__init__).parameters:
         raise NotImplementedError('This Twinkle build lacks GRPOLoss(score_centering=...) and the rollout '
                                   'top-k fields; update the pinned Twinkle before enabling score_centering.')
+
+
+def _check_schema_replay(cfg: 'RLConfig', generation: Optional['GenerationConfig'], template: 'TemplateConfig',
+                         rollout: Optional['RolloutConfig'], distributed_config: Optional['DistributedConfig']) -> None:
+    if not cfg.enable_sampling_replay:
+        raise ValueError('replay_json_schema requires enable_sampling_replay.')
+    if generation is None or not generation.top_k or generation.top_k < 1:
+        raise ValueError('replay_json_schema requires explicit top_k > 0 even for JSON Schema or top_p. '
+                         'A finite top_k changes the support. Disable replay if that is unintended.')
+    temperature = generation.temperature if generation.temperature is not None else 1.
+    # vLLM clamps tiny positive temperatures, which changes the replay distribution.
+    if not math.isfinite(temperature) or temperature < 0.01:
+        raise ValueError('replay_json_schema needs finite temperature >= 0.01.')
+    if generation.repetition_penalty not in (None, 1.) or generation.structured_outputs_regex:
+        raise ValueError('replay_json_schema requires neutral repetition_penalty and no structured_outputs_regex.')
+    if generation.top_p is not None and not 0 < generation.top_p <= 1:
+        raise ValueError('replay_json_schema requires top_p in (0, 1].')
+    if template.sequence_parallel_size > 1:
+        raise ValueError('replay_json_schema requires sequence_parallel_size=1.')
+    if rollout is None or rollout.rollout_sampler != 'vllm' or rollout.async_mode != 'none':
+        raise ValueError('replay_json_schema needs synchronous rollout_sampler=vllm.')
+    if rollout.harness or rollout.tools or rollout.segment_policy != 'drop':
+        raise ValueError('replay_json_schema needs single-turn generation without tools, harness or segments.')
+    # process_configs sizes the synced LoRA slots even for a plain CLI run.
+    overrides = set(rollout.vllm_engine_kwargs) - {'max_loras', 'max_lora_rank'}
+    if rollout.vllm_speculative_config or overrides or rollout.vllm_reasoning_parser:
+        raise ValueError('replay_json_schema requires no speculative decoding, reasoning parser or '
+                         'non-LoRA vllm_engine_kwargs overrides.')
+
+    if cfg.rl_type != 'grpo' or cfg.advantage_estimator not in (None, 'grpo'):
+        raise ValueError('replay_json_schema requires rl_type=grpo and advantage_estimator=grpo.')
+    if distributed_config and (distributed_config.mode != 'ray' or distributed_config.backend not in (None, 'hf')):
+        raise ValueError('replay_json_schema requires mode=ray and backend=hf.')
+    if cfg.beta != 0 or cfg.kl_in_reward or cfg.sync_ref_model or cfg.ref_model or cfg.ref_adapters:
+        raise ValueError('replay_json_schema: beta must be 0, kl_in_reward=false and no reference model.')
+    if cfg.rollout_importance_sampling_mode or cfg.log_rollout_offpolicy_metrics:
+        raise ValueError('replay_json_schema uses sampled old logps. Disable rollout_importance_sampling_mode '
+                         'and log_rollout_offpolicy_metrics for schema replay.')
+    if cfg.log_entropy or cfg.top_entropy_quantile != 1:
+        raise ValueError('replay_json_schema requires log_entropy=false and top_entropy_quantile=1.')
+    if cfg.teacher_model or cfg._teacher_dynamic_self or cfg.sdar_loss_coef or cfg.score_centering:
+        raise ValueError('replay_json_schema does not support teacher scoring, SDAR or score_centering.')
+    try:
+        schema = json.loads(cfg.replay_json_schema)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('replay_json_schema must be a JSON object string.') from exc
+    if not isinstance(schema, dict):
+        raise ValueError('replay_json_schema must describe a JSON Schema object.')
 
 
 def _check_sampling_replay(
